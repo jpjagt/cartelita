@@ -10,7 +10,8 @@ source and TNEW isn't read.
 - Listing `https://www.hampsteadtheatre.com/whats-on/`: one
   `.card--production` per production (title `card__heading`, room
   `card--venue-main-stage` / `card--venue-downstairs`, page link
-  `/production/<slug>/`) whose booking dialog lists every performance:
+  `/production/<slug>/`).
+- Booking dialog (on the production page, or inline on a listing card):
   `li.instances-list__item[data-instances-day=YYYY-MM-DD]` →
   `li.instances-list__time-slot__wrapper[data-time=HH:MM]` with its labels
   (Preview, Press; `data-access` captioned / audio-described) and the
@@ -29,7 +30,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 from cartelera.scrapers import _tnew as tnew
 from cartelera.scrapers import register
@@ -73,6 +74,27 @@ class Production:
         return self.url.rstrip("/").rsplit("/", 1)[-1]
 
 
+def parse_slots(container: BeautifulSoup | Tag) -> list[Slot]:
+    """Extract performance slots from a booking dialog (card or production page)."""
+    slots: list[Slot] = []
+    for day in container.select("li.instances-list__item[data-instances-day]"):
+        for slot in day.select("li.instances-list__time-slot__wrapper[data-time]"):
+            try:
+                start = dt.datetime.fromisoformat(f"{day['data-instances-day']}T{slot['data-time']}")
+            except ValueError:
+                logger.warning("hampstead: unparseable slot %s %s", day.get("data-instances-day"), slot.get("data-time"))
+                continue
+            general = slot.select_one('cog-booking [data-booking-status~="general-booking"]')
+            labels = [LABELS[t] for t in (x.get_text(strip=True) for x in slot.select(".taxonomy-list--instance-type .btn--label")) if t in LABELS]
+            labels += [ACCESS[a] for a in (slot.get("data-access") or "").split() if a in ACCESS]
+            slots.append(Slot(
+                start=start,
+                sold_out=bool(general) and "sold out" in general.get_text(" ").lower(),
+                annotations=labels,
+            ))
+    return slots
+
+
 def parse_listing(html: str) -> list[Production]:
     soup = BeautifulSoup(html, "html.parser")
     out: list[Production] = []
@@ -82,23 +104,7 @@ def parse_listing(html: str) -> list[Production]:
         if not link or not heading:
             continue
         room = next((name for cls, name in ROOMS.items() if cls in (card.get("class") or [])), "")
-        slots: list[Slot] = []
-        for day in card.select("li.instances-list__item[data-instances-day]"):
-            for slot in day.select("li.instances-list__time-slot__wrapper[data-time]"):
-                try:
-                    start = dt.datetime.fromisoformat(f"{day['data-instances-day']}T{slot['data-time']}")
-                except ValueError:
-                    logger.warning("hampstead: unparseable slot %s %s", day.get("data-instances-day"), slot.get("data-time"))
-                    continue
-                general = slot.select_one('cog-booking [data-booking-status~="general-booking"]')
-                labels = [LABELS[t] for t in (x.get_text(strip=True) for x in slot.select(".taxonomy-list--instance-type .btn--label")) if t in LABELS]
-                labels += [ACCESS[a] for a in (slot.get("data-access") or "").split() if a in ACCESS]
-                slots.append(Slot(
-                    start=start,
-                    sold_out=bool(general) and "sold out" in general.get_text(" ").lower(),
-                    annotations=labels,
-                ))
-        out.append(Production(url=link, title=tnew.plain(heading.get_text(" ")), room=room, slots=slots))
+        out.append(Production(url=link, title=tnew.plain(heading.get_text(" ")), room=room, slots=parse_slots(card)))
     return out
 
 
@@ -141,8 +147,12 @@ class HampsteadTheatreScraper:
         pages = tnew.fetch_pages(p.url for p in productions)
         for prod in productions:
             if prod.url in pages:
-                prod.price = parse_price(pages[prod.url])
-                prod.image_url = tnew.meta_image(BeautifulSoup(pages[prod.url], "html.parser"))
+                page_html = pages[prod.url]
+                soup = BeautifulSoup(page_html, "html.parser")
+                prod.price = parse_price(page_html)
+                prod.image_url = tnew.meta_image(soup)
+                if not prod.slots:
+                    prod.slots = parse_slots(soup)
         return build(productions, today)
 
 

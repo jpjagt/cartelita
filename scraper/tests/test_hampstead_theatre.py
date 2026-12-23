@@ -4,6 +4,8 @@
 import datetime as dt
 from pathlib import Path
 
+from bs4 import BeautifulSoup
+
 from cartelera.scrapers import hampstead_theatre as hp
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -28,3 +30,30 @@ def test_full_price_ladders_not_concessions():
     _prods, events = _events()
     assert {e.price for e in events if e.title == "Jumpers"} <= {"£25–65", "sold-out"}
     assert {e.price for e in events if e.title == "Dogstar"} <= {"£10–35", "sold-out"}
+
+
+def test_parse_slots_from_production_page_when_listing_has_no_dialog():
+    listing_html = """
+    <article class="card card--production card--venue-main-stage">
+      <h2 class="card__heading">Jumpers</h2>
+      <a href="https://www.hampsteadtheatre.com/production/jumpers/">Book</a>
+    </article>
+    """
+    prod_html = """
+    <ul>
+      <li class="instances-list__item" data-instances-day="2026-12-30">
+        <ul>
+          <li class="instances-list__time-slot__wrapper" data-time="19:30" data-access="captioned">
+            <cog-booking><a data-booking-status="general-booking">Book</a></cog-booking>
+          </li>
+        </ul>
+      </li>
+    </ul>
+    """
+    prods = hp.parse_listing(listing_html)
+    assert len(prods) == 1 and prods[0].slots == []
+    prods[0].slots = hp.parse_slots(BeautifulSoup(prod_html, "html.parser"))
+    events = hp.build(prods, dt.date(2026, 12, 23))
+    assert len(events) == 1
+    assert events[0].external_id == "jumpers@2026-12-30T19:30"
+    assert "captioned" in events[0].annotations
